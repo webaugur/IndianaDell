@@ -2,6 +2,20 @@
 
 One entry per change, newest first. Scripts live in `scripts/system/` (and `scripts/storage/`). They need root, so David runs them with `sudo`; the status line records whether the result has been checked.
 
+## 2026-11-27 — `scripts/system/dump-apple-sd-to-pictor.sh` (Tower5810)
+
+- **Machine:** Tower5810. Dumps the 256 GB encrypted Apple SD card currently in the Genesys Logic microSD reader (`05e3:0751`, `/dev/disk/by-id/usb-Generic_STORAGE_DEVICE-0:0`, appeared as `/dev/sdf`).
+- **Card:** 500824064 × 512-byte sectors (256421920768 bytes, 256 GB / 238.8 GiB), GPT `fa5defd9-fc78-4677-8601-0d51d2abc741`. Partitions: 200M `vfat` EFI (`sdf1`, start 40), 238.5G Apple Core Storage FileVault 2 `cs_fvault2` labelled Documents (`sdf2`, start 409640), 128M `hfsplus` "Boot OS X" (`sdf3`, start 500561880). The by-id name is the reader, not unique to this card, so the script also checks size, GPT UUID and this exact three-partition layout and refuses internal SATA disks (`sda`/`sdb`/`sdc`) and any USB disk that does not match.
+- **Pictor incoming:** none existed on Tower5810 (searched home, Pictures, Documents, Applications, configs). Default destination is therefore `~/Pictures/Pictor/incoming/apple-256g-sd-2026-11-27/`. Override with a positional argument or `--dest DIR`.
+- **What it does:** writes a raw whole-disk `.img` plus `sfdisk -d`, `parted`, `gdisk -l`, metadata, and a SHA-256 of the finished image. Default rate is 10 MiB/s, run under `ionice -c 3` and `nice -n 19`, so the ZFS rpool (spinning disk + TEAM SSD special vdev) is not slammed. Prefers `ddrescue` if `gddrescue` is installed (resume mapfile, `--max-read-rate`, `--idirect`, `--reopen-on-error`); otherwise a Python 3 rate-limited copier with resume and `posix_fadvise` to drop cache. Re-running continues a partial image. Source is opened read-only; the script never writes to the card. `--dry-run` identifies the card and prints the plan without writing anything and without needing root.
+- **Needs:** `bash`, `python3`, `ionice`, `nice`, `sfdisk`, `parted`, `gdisk`, `sha256sum` (all present). Optional, not required: `sudo apt install gddrescue pv libfvde-utils`. `gddrescue` is the better copier if you want it; `pv` is unused by this script; `libfvde-utils` is only for later decrypt of the image.
+- **Run:** leave the card in the reader, then `sudo bash ~/Documents/IndianaDell/scripts/system/dump-apple-sd-to-pictor.sh`. At 10 MiB/s a full image is about 6.6 hours. If the Genesys reader drops the card (it already went size 0 once at 13:47 Eastern on 2026-11-27 and came back a minute later), re-seat it and re-run the same command; it resumes.
+- **Test without root:** `bash ~/Documents/IndianaDell/scripts/system/dump-apple-sd-to-pictor.sh --help` and `--dry-run`.
+- **Later decrypt (image only, no SD card):** `sudo apt install libfvde-utils`, then `sudo fvdemount -o 209735680 -p 'PASSWORD' ~/Pictures/Pictor/incoming/apple-256g-sd-2026-11-27/apple-256g-sd-2026-11-27.img /path/to/clear` and `sudo mount -o loop,ro /path/to/clear/fvde1 /path/to/mnt`. If `fvdemount` asks for `-e EncryptedRoot.plist.wipekey`, that file is usually on the 128M Boot OS X partition in the image (loop partition 3).
+- **Undo:** delete the destination folder (nothing on the host or the card is changed besides the new image files).
+- **Status:** written, `--help` and `--dry-run` tested, not yet run for a real dump.
+
+
 ## 2026-11-01 — `scripts/system/make-freedos-flash-stick.sh` (Safar, any Ubuntu)
 
 - **Machine:** run on Safar (Ubuntu 22.04) to build a USB stick for flashing the E6410 BIOS. Works on any machine with the tools below.
