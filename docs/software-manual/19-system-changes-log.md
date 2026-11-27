@@ -2,6 +2,20 @@
 
 One entry per change, newest first. Scripts live in `scripts/system/` (and `scripts/storage/`). They need root, so David runs them with `sudo`; the status line records whether the result has been checked.
 
+## 2026-11-27 — `scripts/system/mount-apple-sd.sh` (Tower5810)
+
+- **Machine:** Tower5810. Read-only mount (and unmount) of the 256 GB FileVault 2 Apple SD card, or of the raw image written by `dump-apple-sd-to-pictor.sh`.
+- **Card fingerprint:** same as the dump script (GPT `fa5defd9-fc78-4677-8601-0d51d2abc741`, 500824064 sectors, 200M EFI + 238.5G `cs_fvault2` Documents + 128M `hfsplus` Boot OS X). Internal SATA disks are refused. `--image` verifies size and that GPT layout in the file without needing root.
+- **What it does:** with sudo, optionally attaches the image with `losetup --partscan --read-only`, mounts Boot OS X read-only just long enough to copy `EncryptedRoot.plist.wipekey` if present, runs `fvdemount -o 209735680` (password prompt on the terminal; `--recovery` uses `-r`), then mounts the decrypted `fvde1` node as HFS+ read-only at `/mnt/apple-sd` (override with `--mountpoint`) with `uid`/`gid` of the invoking user. Options used for HFS+ were checked against this kernel's `hfsplus.ko` (`ro`, `uid`, `gid`). `norecovery`/`noload` are not hfsplus options and are not used. `--unmount` reverses the mounts, detaches loop devices, and removes `/run/mount-apple-sd` state. Never writes to the card or the image.
+- **fvdemount caveat:** Ubuntu 26.04's `libfvde-utils` 20240502 `fvdemount` cannot mount. It was built with libfuse3, but 20240502's tools only compile the FUSE path under `HAVE_LIBFUSE` (not `HAVE_LIBFUSE3`), so they fail with "No sub system to mount FVDE format." `sudo apt install libfvde-utils` is therefore not sufficient. A working `fvdemount` was built on Tower5810 from libfvde **20260923** (which has the FUSE3 ifdefs), statically linked with libfuse3, prefix `~/Documents/Grok_Automation/libfvde-fuse`. The script prefers `$HOME/Documents/Grok_Automation/libfvde-fuse/bin/fvdemount`. Rebuild: `cd ~/Documents/Grok_Automation/libfvde-fuse-src/libfvde-20260923 && ./configure --prefix=$HOME/Documents/Grok_Automation/libfvde-fuse --disable-python --enable-static-executables && make -j$(nproc) && make install`. `libfuse3-dev`, `gcc`, and `make` were already present; no sudo was required for the build.
+- **HFS+:** the `hfsplus` kernel module is present on Tower5810 (`7.0.0-44-generic`) and is loaded with `modprobe` if needed. `hfsprogs` is not required for a read-only mount.
+- **Password:** by default `fvdemount` prompts interactively for the FileVault user password (`fvdetools_prompt_for_password`). Do not pass `-p` on the command line. `--recovery` prompts in the script and passes `-r`, which is briefly visible in the process list.
+- **Run:** `sudo bash ~/Documents/IndianaDell/scripts/system/mount-apple-sd.sh` (physical card) or `sudo bash ~/Documents/IndianaDell/scripts/system/mount-apple-sd.sh --image` (default image path `~/Pictures/Pictor/incoming/apple-256g-sd-2026-11-27/apple-256g-sd-2026-11-27.img`). Unmount: `sudo bash ~/Documents/IndianaDell/scripts/system/mount-apple-sd.sh --unmount`.
+- **Test without root:** `bash ~/Documents/IndianaDell/scripts/system/mount-apple-sd.sh --help` and `--dry-run`.
+- **Undo:** the unmount command above. Nothing is written to the card or image.
+- **Status:** written, `--help` and `--dry-run` tested, not yet run for a real mount.
+
+
 ## 2026-11-27 — `scripts/system/dump-apple-sd-to-pictor.sh` (Tower5810)
 
 - **Machine:** Tower5810. Dumps the 256 GB encrypted Apple SD card currently in the Genesys Logic microSD reader (`05e3:0751`, `/dev/disk/by-id/usb-Generic_STORAGE_DEVICE-0:0`, appeared as `/dev/sdf`).
