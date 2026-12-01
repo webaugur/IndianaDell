@@ -1,0 +1,3 @@
+[submodule "nvdriver"]
+	path = nvdriver
+	url = https://github.com/QuixiAI/nvdriver.git
