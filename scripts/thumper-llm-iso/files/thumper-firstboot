@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# One-shot tuning on the real hardware after the first boot (then disables itself).
+set -euxo pipefail
+# Trimmed initramfs: only modules this machine needs. Done here (not in the installer
+# chroot) so module detection sees the real root disk controller.
+echo 'MODULES=dep' > /etc/initramfs-tools/conf.d/thumper-modules-dep.conf
+update-initramfs -u -k all
+# cloud-init only needed to create the user on first boot.
+touch /etc/cloud/cloud-init.disabled
+systemctl disable thumper-firstboot.service
