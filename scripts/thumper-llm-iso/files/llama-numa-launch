@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Start llama-server pinned to the NUMA node that owns the GPU's PCIe root.
+# Config: /etc/llama/llama.env (MODEL, LLAMA_* and NUMA_* variables).
+set -euo pipefail
+source /etc/llama/llama.env
+gpu=${LLAMA_GPU_PCI:-auto}
+if [[ $gpu == auto ]]; then
+  gpu=""
+  for d in /sys/bus/pci/devices/*; do
+    [[ $(cat "$d/vendor") == 0x10de ]] || continue
+    case $(cat "$d/class") in 0x0300*|0x0302*) gpu=$(basename "$d"); break;; esac
+  done
+fi
+node=-1
+[[ -n $gpu && -r /sys/bus/pci/devices/$gpu/numa_node ]] && node=$(cat "/sys/bus/pci/devices/$gpu/numa_node")
+model=/var/lib/llama/models/$MODEL_FILE
+[[ -f $model ]] || { echo "llama: model $model missing; run llama-fetch-model" >&2; exit 1; }
+args=(-m "$model" --host 0.0.0.0 --port "${LLAMA_PORT:-8080}" -ngl 999 -c "${LLAMA_CTX:-16384}"
+      -t "${LLAMA_THREADS:-4}" --alias "${MODEL_FILE%.gguf}")
+# shellcheck disable=SC2206
+extra=(${LLAMA_EXTRA_ARGS:-})
+if [[ $node -ge 0 ]] && command -v numactl >/dev/null; then
+  pol=--membind=$node; [[ ${NUMA_MEM_POLICY:-membind} == preferred ]] && pol=--preferred=$node
+  echo "llama: GPU $gpu on NUMA node $node -> numactl --cpunodebind=$node $pol"
+  exec numactl --cpunodebind="$node" "$pol" /opt/llama/bin/llama-server "${args[@]}" "${extra[@]}"
+fi
+echo "llama: GPU ${gpu:-none} NUMA node unknown ($node); starting unpinned"
+exec /opt/llama/bin/llama-server "${args[@]}" "${extra[@]}"
