@@ -2,6 +2,16 @@
 
 One entry per change, newest first. Scripts live in `scripts/system/` (and `scripts/storage/`). They need root, so David runs them with `sudo`; the status line records whether the result has been checked.
 
+## 2026-12-06 — Library pool, fio benches, storage scripts (Tower5810)
+
+- **Machine:** Tower5810. Two Hitachi HUS72303CLAR3000 3 TB SAS disks were wiped (YXG65T3K low-level reformatted 520→512-byte sectors with `sg_format`, 17:05–23:44 EST; YXG6YMXK empty SASTEST signatures erased) and built as a ZFS mirror, originally named `salvage`, later renamed `Library` and mounted at `/Library`.
+- **Properties:** `ashift=12`, `compression=zstd`, `sync=always`, `logbias=latency`, `acltype=posixacl`. Datasets `Library/thumper-hynix` and `Library/thumper-hdd`. Disk write caches are off (WCE=0). The PERC H710 is in IT mode, so its cache and battery are unused.
+- **Access:** group `library` (gid 1001, member `user`), directories mode 2775 (setgid), default POSIX ACLs `g:library:rwx`. The pool is also mounted at `/home/user/Library`. New accounts get `~/Library -> /Library` from `/etc/skel`.
+- **Benchmarks:** fio 3.41 of the empty Library pool (then still named `salvage`) and of live `rpool` are in Chapter 20. Raw logs: `~/Documents/Grok_Automation/sas-format/bench-2026-12-06/` and `bench-rpool-2026-12-06/`.
+- **Scripts added:** `scripts/storage/create-pool.sh`, `scripts/storage/image-hynix.sh`, `scripts/storage/progress-logger.sh`.
+- **Status:** pool online, benches completed, test datasets destroyed, documented in Chapter 20.
+
+
 ## 2026-11-27 — `scripts/system/mount-apple-sd.sh` (Tower5810)
 
 - **Machine:** Tower5810. Read-only mount (and unmount) of the 256 GB FileVault 2 Apple SD card, or of the raw image written by `dump-apple-sd-to-pictor.sh`.

@@ -1,7 +1,7 @@
 ---
 title: "B1GMB42 Software Manual"
 author: "IndianaDell workspace"
-date: "2026-09-04"
+date: "2026-12-06"
 header-includes:
   - \setlength{\parskip}{0.4em}
 ---
@@ -50,6 +50,8 @@ This manual documents every **host-facing install** the IndianaDell workspace pr
 - 16 QEMU
 - 17 ZFS SMB share (`/home`)
 - 18 Disk IO tuning (UI responsiveness)
+- 19 System changes log
+- 20 Library pool and rpool storage
 - Appendix A — Bin launchers
 - Appendix B — Apt packages
 

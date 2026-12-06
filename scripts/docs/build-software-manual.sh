@@ -12,7 +12,7 @@ log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 command -v pandoc >/dev/null || { echo "pandoc not found — install via apt (rebuild Phase 2)" >&2; exit 1; }
 command -v xelatex >/dev/null || { echo "xelatex not found — install texlive-xetex" >&2; exit 1; }
 
-mapfile -t CHAPTERS < <(find "$MANUAL_DIR" -maxdepth 1 -type f \( -name '0*.md' -o -name '1*.md' -o -name 'appendix-*.md' \) | sort)
+mapfile -t CHAPTERS < <(find "$MANUAL_DIR" -maxdepth 1 -type f \( -name '0*.md' -o -name '1*.md' -o -name '2*.md' -o -name 'appendix-*.md' \) | sort)
 
 if [[ ${#CHAPTERS[@]} -eq 0 ]]; then
   echo "No chapter files in $MANUAL_DIR" >&2
