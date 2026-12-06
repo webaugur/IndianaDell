@@ -2,6 +2,17 @@
 
 One entry per change, newest first. Scripts live in `scripts/system/` (and `scripts/storage/`). They need root, so David runs them with `sudo`; the status line records whether the result has been checked.
 
+## 2026-12-06 — `scripts/sensors/indiana-sensor-watch.sh`: ignore commanded-off chassis fans (Tower5810)
+
+- **Machine:** Tower5810.
+- **Why:** the watchdog raised "Chassis fan stopped — Other Fan (fan4) dropped to 0 RPM" (2026-12-05 00:37 and 02:12 EST) when the BIOS idled the fan.
+- **What changed:** a chassis fan reading 0 RPM now alerts only if `dell_smm` `pwmN` reads a number above 0 (fan commanded on). `pwmN` = 0 (commanded off) or unreadable is ignored. On this T5810 every `pwmN` returns ENODATA under BIOS auto control (`pwmN_enable` = 2), so chassis 0-RPM alerts are effectively off. The CPU fan alert (0 RPM crit, under `WARN_CPU_FAN_RPM` warn) is unchanged.
+- **Run:** `sudo ~/Documents/IndianaDell/bin/apply-sensor-watch`
+- **Test without root:** `bash ~/Documents/IndianaDell/scripts/sensors/indiana-sensor-watch.sh --once`
+- **Undo:** `git revert` this commit, then re-run `apply-sensor-watch`.
+- **Status:** written, `bash -n` and `--once` tested; not yet installed.
+
+
 ## 2026-11-27 — `scripts/system/mount-apple-sd.sh` (Tower5810)
 
 - **Machine:** Tower5810. Read-only mount (and unmount) of the 256 GB FileVault 2 Apple SD card, or of the raw image written by `dump-apple-sd-to-pictor.sh`.

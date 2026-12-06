@@ -97,7 +97,7 @@ indiana-sensor-watch --once
 journalctl -t indiana-sensor-watch -f
 ```
 
-Config: `/etc/indiana-sensor-watch.conf` (defaults in `etc/indiana-sensor-watch.conf`). `THROTTLE=0` / `THROTTLE_CPU=0` disable clock writes. `dell_smm` fan2 is ignored (unused HDD_FAN header).
+Config: `/etc/indiana-sensor-watch.conf` (defaults in `etc/indiana-sensor-watch.conf`). `THROTTLE=0` / `THROTTLE_CPU=0` disable clock writes. `dell_smm` fan2 is ignored (unused HDD_FAN header). A chassis fan at 0 RPM alerts only when its `pwmN` reads above 0 (commanded on); when `pwmN` reads 0 or is unreadable (BIOS auto control, the normal case on this T5810) the 0 RPM reading is ignored. The CPU fan alert is unchanged.
 
 ## Monitor input select
 

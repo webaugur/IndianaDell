@@ -487,7 +487,16 @@ sample_smm() {
           alert fan-cpu warn "CPU fan slow" "Processor Fan is ${rpm} RPM"
         fi
       elif [[ "${FAN_SEEN[$base]:-0}" == 1 && "$rpm" -eq 0 ]]; then
-        alert "fan-$base" crit "Chassis fan stopped" "$label ($base) dropped to 0 RPM"
+        # 0 RPM on a chassis fan is only a fault if the fan was commanded on.
+        # dell_smm pwmN: 0 = commanded off. Unreadable (BIOS auto control on the
+        # T5810 returns ENODATA) = cannot tell, so stay quiet.
+        local pwm
+        pwm=$(cat "$h/pwm${base#fan}" 2>/dev/null || true)
+        if [[ "$pwm" =~ ^[0-9]+$ ]] && (( pwm > 0 )); then
+          alert "fan-$base" crit "Chassis fan stopped" "$label ($base) dropped to 0 RPM while commanded on (pwm $pwm)"
+        else
+          say "  ${base}: 0 RPM ignored (pwm ${pwm:-unreadable})"
+        fi
       fi
     done
   done
