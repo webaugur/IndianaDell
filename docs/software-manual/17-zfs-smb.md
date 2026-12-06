@@ -63,3 +63,5 @@ Anonymous tree connect to `[home]` must be `NT_STATUS_ACCESS_DENIED`.
 | | Change ZFS `sharesmb` (survives reboot once set) |
 
 Post-rebuild: `sudo bin/apply-zfs-smb` then `sudo smbpasswd -a user`.
+
+See also Chapter 20 for the **Library** pool (the two 3 TB SAS disks, formerly named `salvage`), the `rpool` special vdev, and the December 2026 fio benchmarks.
