@@ -16,6 +16,8 @@ strip_aliases() { [[ -f $ALIASES ]] && sed -i "/^${MARK_BEGIN//\//\\/}\$/,/^${MA
 
 if [[ $REVERT -eq 1 ]]; then
   systemctl --user disable --now chrome-cap-check.timer chrome-cap-check.path 2>/dev/null || true
+  find "$UNITDIR" -path '*/app-*-.scope.d/10-chrome-cap.conf' -delete 2>/dev/null || true
+  find "$UNITDIR" -maxdepth 1 -type d -name 'app-*-.scope.d' -empty -delete 2>/dev/null || true
   rm -f "$UNITDIR/chrome.slice" "$WRAP" "$UNITDIR"/chrome-cap-check.* "$HOME/.config/chrome-cap/root"; strip_aliases
   for f in "$BK"/*.desktop; do [[ -e $f ]] || continue; cp -f "$f" "$APPS/$(basename "$f")"; done
   for n in google-chrome com.google.Chrome; do [[ -e $BK/$n.desktop.system ]] && rm -f "$APPS/$n.desktop"; done
@@ -34,6 +36,22 @@ MemoryAccounting=yes
 CPUWeight=80
 IOWeight=50
 UNIT
+# Chrome 150 moves its main process into app-com.google.Chrome-<pid>.scope and GNOME keeps the rest in
+# app-gnome-<desktop-id>-<pid>.scope, both under app.slice, i.e. outside chrome.slice. Give those scope-name
+# prefixes the same MemoryHigh/MemoryMax via user-unit drop-ins (they apply to live and to new scopes).
+write_scope_dropin() {
+  local d="$UNITDIR/$1.scope.d"; mkdir -p "$d"
+  cat > "$d/10-chrome-cap.conf" <<DROP
+# Managed by IndianaDell apply-chrome-cap (same budget as chrome.slice). Removed by: bin/apply-chrome-cap --revert
+[Scope]
+MemoryAccounting=yes
+MemoryHigh=$HIGH
+MemoryMax=$MAX
+DROP
+}
+write_scope_dropin 'app-com.google.Chrome-'
+for id in google-chrome com.google.Chrome; do write_scope_dropin "app-gnome-$(systemd-escape "$id")-"; done
+for f in "$APPS"/chrome-*.desktop; do [[ -e $f ]] && write_scope_dropin "app-gnome-$(systemd-escape "$(basename "$f" .desktop)")-"; done
 systemctl --user daemon-reload
 
 # System launchers: copy to the user dir with Exec rewritten.
