@@ -28,7 +28,7 @@ Options:
 | `--list` | enumerate `/dev/input/event*` and `/dev/hidraw*`: path, kind, bus, vendor:product, USB interface number, USB device, name, phys, uniq |
 | `--device PATH` | use this evdev or hidraw node; every node of the same USB device is watched |
 | `--vid VID` | vendor to auto-pick, hex (default `0430`) |
-| `--grab` | `EVIOCGRAB` the evdev nodes; released on exit and Ctrl-C (the kernel also releases it when the fd closes, e.g. on a crash) |
+| `--grab` | `EVIOCGRAB` the evdev nodes; released on exit, on Ctrl-C or holding Esc for 2 seconds, and on SIGHUP, SIGTERM and SIGINT (the kernel also releases it when the fd closes, e.g. on a crash) |
 | `--leds` | turn Num/Caps/Scroll/Compose/Kana on and off once each, log the read-back, then restore the original LED state |
 | `-h`, `--help` | help |
 
@@ -50,7 +50,7 @@ device with interface numbers, the HID report descriptor(s) in hex,
 2. Hold 6 or more keys together to test rollover/ghosting.
 3. Test the Sun extra keys: Stop Again Props Undo Front Copy Open Paste Find
    Cut, Help, mute/volume/power.
-4. Ctrl-C to stop and get the summary.
+4. Ctrl-C to stop and get the summary. With `--grab`, press Ctrl-C (left or right Ctrl) on the tested keyboard, or hold Esc for 2 seconds; the tool reads these from the keyboard itself.
 
 Event line columns: monotonic time in ms, delta since the previous event of
 the same key in ms (chatter/bounce shows as deltas under ~10 ms), node,
@@ -60,10 +60,12 @@ usage 0x04 = A), key code number and name, down/up/repeat, keys held now.
 Raw reports: `HID[len] xx xx ...`, flagged when the key array contains the
 rollover error code `0x01`.
 
-Summary on Ctrl-C (also written to the log): every key seen with
+Summary on exit (also written to the log), including SIGHUP, SIGTERM and SIGINT: every key seen with
 press/release/repeat counts and its scan values, keys pressed but never
 released, chatter (re-presses under 15 ms), max simultaneous keys held, hidraw
 report count and rollover-error reports, `SYN_DROPPED` count.
+
+Every log line is flushed immediately, so a force-killed process still leaves its event lines.
 
 ## Build
 

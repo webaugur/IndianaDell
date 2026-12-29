@@ -6,12 +6,23 @@ use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn on_signal(_: libc::c_int) {
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+extern "C" fn on_signal(sig: libc::c_int) {
+    let _ = STOP_SIGNAL.compare_exchange(0, sig, Ordering::SeqCst, Ordering::SeqCst);
     STOP.store(true, Ordering::SeqCst);
+}
+
+fn signal_name(sig: libc::c_int) -> &'static str {
+    match sig {
+        libc::SIGINT => "SIGINT",
+        libc::SIGTERM => "SIGTERM",
+        libc::SIGHUP => "SIGHUP",
+        _ => "device or other error",
+    }
 }
 
 const EV_SYN: u16 = 0;
@@ -94,10 +105,25 @@ fn chown_fd(file: &File, s: &SudoUser) -> std::io::Result<()> {
 struct Log {
     file: Option<File>,
     pub path: Option<PathBuf>,
+    stdout_gone: bool,
 }
 impl Log {
     fn new() -> Self {
-        Log { file: None, path: None }
+        Log { file: None, path: None, stdout_gone: false }
+    }
+    // The terminal may disappear on SIGHUP; the log file must still be written.
+    fn show(&mut self, s: &str) {
+        if !self.stdout_gone {
+            let mut o = std::io::stdout();
+            if writeln!(o, "{}", s).and_then(|_| o.flush()).is_err() {
+                self.stdout_gone = true;
+            }
+        }
+    }
+    fn saved(&mut self) {
+        if let Some(p) = self.path.clone() {
+            self.show(&format!("Log saved: {}", p.display()));
+        }
     }
     fn open(&mut self, vid: u16, pid: u16) -> std::io::Result<PathBuf> {
         let sudo = lookup_sudo_user(
@@ -113,7 +139,7 @@ impl Log {
             .collect();
         fs::create_dir_all(&dir)?;
         let warn = |p: &Path, e: std::io::Error| {
-            eprintln!("warning: cannot change owner of {}: {}", p.display(), e);
+            let _ = writeln!(std::io::stderr(), "warning: cannot change owner of {}: {}", p.display(), e);
         };
         if let Some(s) = owner {
             for d in missing.iter().rev() {
@@ -151,11 +177,12 @@ impl Log {
         Ok(path)
     }
     fn line(&mut self, s: &str) {
-        println!("{}", s);
+        // Write and flush every line first so kill -9 still leaves the events.
         if let Some(f) = self.file.as_mut() {
             let _ = writeln!(f, "{}", s);
             let _ = f.flush();
         }
+        self.show(s);
     }
 }
 
@@ -453,39 +480,235 @@ fn descriptor_has_report_id(d: &[u8]) -> bool {
     false
 }
 
+// ---------------------------------------------------------------- exit detection
+const ESC_HOLD_MS: f64 = 2000.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExitChord {
+    CtrlC,
+    HoldEsc,
+}
+impl ExitChord {
+    fn describe(self) -> &'static str {
+        match self {
+            ExitChord::CtrlC => "Ctrl-C",
+            ExitChord::HoldEsc => "Esc held for 2 seconds",
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct ExitDetector {
+    held: BTreeSet<(String, u16)>,
+    esc: BTreeMap<String, f64>,
+    exit: Option<ExitChord>,
+}
+impl ExitDetector {
+    fn event(&mut self, node: &str, t: f64, ev: &InputEvent, grabbed: bool) -> Option<ExitChord> {
+        if !grabbed || self.exit.is_some() {
+            return self.exit;
+        }
+        let ty = ev.event_type().0;
+        let code = ev.code();
+        if ty == EV_SYN && code == SYN_DROPPED {
+            self.held.retain(|(n, _)| n != node);
+            self.esc.remove(node);
+            return None;
+        }
+        if ty != EV_KEY {
+            return None;
+        }
+        let ctrl_l = KeyCode::KEY_LEFTCTRL.0;
+        let ctrl_r = KeyCode::KEY_RIGHTCTRL.0;
+        let c = KeyCode::KEY_C.0;
+        let esc = KeyCode::KEY_ESC.0;
+        if code != ctrl_l && code != ctrl_r && code != c && code != esc {
+            return None;
+        }
+        let id = (node.to_string(), code);
+        match ev.value() {
+            1 => {
+                self.held.insert(id);
+                if code == esc {
+                    self.esc.entry(node.to_string()).or_insert(t);
+                }
+                let has = |k: u16| self.held.contains(&(node.to_string(), k));
+                if (code == c || code == ctrl_l || code == ctrl_r)
+                    && has(c) && (has(ctrl_l) || has(ctrl_r)) {
+                    self.exit = Some(ExitChord::CtrlC);
+                }
+            }
+            0 => {
+                self.tick(t);
+                self.held.remove(&id);
+                if code == esc {
+                    self.esc.remove(node);
+                }
+            }
+            // Autorepeat neither starts nor restarts the Esc timer.
+            _ => {
+                self.tick(t);
+            }
+        }
+        self.exit
+    }
+    fn tick(&mut self, t: f64) -> Option<ExitChord> {
+        if self.exit.is_none() && self.esc.values().any(|start| t - start >= ESC_HOLD_MS) {
+            self.exit = Some(ExitChord::HoldEsc);
+        }
+        self.exit
+    }
+}
+
+#[derive(Default)]
+struct Capture {
+    an: Analyzer,
+    pending_scan: HashMap<String, u32>,
+    exit: ExitDetector,
+}
+impl Capture {
+    fn stopped(&mut self) -> bool {
+        STOP.load(Ordering::SeqCst) || self.exit.tick(mono_ms()).is_some()
+    }
+
+    // During the LED test, check every evdev node without waiting.
+    fn read_evdevs(&mut self, evdevs: &mut [(String, Device)], pfds: Option<&[libc::pollfd]>, log: &mut Log) {
+        for idx in 0..evdevs.len() {
+            if self.stopped() {
+                break;
+            }
+            if let Some(p) = pfds {
+                if p[idx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
+                    continue;
+                }
+            }
+            let (path, d) = &mut evdevs[idx];
+            let evs: Vec<InputEvent> = match d.fetch_events() {
+                Ok(it) => it.collect(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    log.line(&format!("{} read error: {} (device unplugged?)", path, e));
+                    STOP.store(true, Ordering::SeqCst);
+                    continue;
+                }
+            };
+            let grabbed = d.is_grabbed();
+            for ev in evs {
+                self.event(path, mono_ms(), &ev, grabbed, log);
+                if self.exit.exit.is_some() || STOP.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn event(&mut self, path: &str, t: f64, ev: &InputEvent, grabbed: bool, log: &mut Log) {
+        let et = ev.event_type().0;
+        let code = ev.code();
+        let val = ev.value();
+        if et == EV_MSC && code == MSC_SCAN {
+            self.pending_scan.insert(path.to_string(), val as u32);
+        } else if et == EV_KEY {
+            let scan = self.pending_scan.remove(path);
+            let kl = self.an.key(path, t, code, val, scan);
+            let vs = match val { 0 => "up", 1 => "down", 2 => "repeat", _ => "?" };
+            log.line(&format!(
+                "{:>14.3}  {:>9}  {:<21} {:<11} {:>4} {:<20} {:<6}  {}",
+                t,
+                kl.dt.map(|d| format!("{:.3}", d)).unwrap_or_else(|| "-".into()),
+                path,
+                scan.map(|s| format!("0x{:08x}", s)).unwrap_or_else(|| "-".into()),
+                code,
+                key_name(code),
+                vs,
+                kl.held
+            ));
+            // Record the chord keys before acting on them so they count in the test.
+            self.exit.event(path, t, ev, grabbed);
+        } else if et == EV_SYN && code == SYN_DROPPED {
+            self.an.dropped += 1;
+            self.exit.event(path, t, ev, grabbed);
+            log.line(&format!("{:>14.3}  {:<21} SYN_DROPPED (kernel dropped events)", t, path));
+        } else if et == EV_LED {
+            log.line(&format!("{:>14.3}  {:<21} EV_LED code {} value {}", t, path, code, val));
+        } else if et != EV_SYN && et != EV_MSC {
+            log.line(&format!("{:>14.3}  {:<21} type {} code {} value {}", t, path, et, code, val));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- LED test
-fn led_test(devs: &mut [(String, Device)], log: &mut Log) {
-    let leds = [
-        (LedCode::LED_NUML, "NUMLOCK"),
-        (LedCode::LED_CAPSL, "CAPSLOCK"),
-        (LedCode::LED_SCROLLL, "SCROLLLOCK"),
-        (LedCode::LED_COMPOSE, "COMPOSE"),
-        (LedCode::LED_KANA, "KANA"),
-    ];
-    for (path, d) in devs.iter_mut() {
+const LEDS: [(LedCode, &str); 5] = [
+    (LedCode::LED_NUML, "NUMLOCK"),
+    (LedCode::LED_CAPSL, "CAPSLOCK"),
+    (LedCode::LED_SCROLLL, "SCROLLLOCK"),
+    (LedCode::LED_COMPOSE, "COMPOSE"),
+    (LedCode::LED_KANA, "KANA"),
+];
+
+type LedStates = Vec<(usize, evdev::AttributeSet<LedCode>)>;
+
+fn write_leds(d: &mut Device, o: &evdev::AttributeSet<LedCode>) {
+    for (code, _) in LEDS {
+        let _ = d.send_events(&[*LedEvent::new(code, if o.contains(code) { 1 } else { 0 })]);
+    }
+}
+
+fn led_wait(devs: &mut [(String, Device)], ms: u64, cap: &mut Capture, log: &mut Log) -> bool {
+    let end = mono_ms() + ms as f64;
+    loop {
+        cap.read_evdevs(devs, None, log);
+        if cap.stopped() {
+            return false;
+        }
+        let left = end - mono_ms();
+        if left <= 0.0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis((left.ceil() as u64).min(50)));
+    }
+}
+
+fn led_test(devs: &mut [(String, Device)], log: &mut Log, cap: &mut Capture) -> LedStates {
+    let mut pending: LedStates = Vec::new();
+    for i in 0..devs.len() {
+        if cap.stopped() {
+            break;
+        }
+        let (path, d) = &mut devs[i];
+        let path = path.clone();
         let supported = d.supported_leds().map(|s| s.iter().collect::<Vec<_>>());
-        let orig = d.get_led_state().ok();
+        if let Ok(o) = d.get_led_state() {
+            pending.push((i, o));
+        }
         log.line(&format!("LEDS {} supported: {}", path, supported.as_ref().map(|s| s.iter().map(|l| format!("{:?}", l)).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "none".into())));
-        for (code, name) in leds {
+        for (code, name) in LEDS {
+            if cap.stopped() {
+                return pending;
+            }
             let sup = supported.as_ref().map(|s| s.contains(&code)).unwrap_or(false);
-            let r1 = d.send_events(&[*LedEvent::new(code, 1)]);
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            let on = d.get_led_state().map(|s| s.contains(code)).ok();
-            let _ = d.send_events(&[*LedEvent::new(code, 0)]);
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let off = d.get_led_state().map(|s| s.contains(code)).ok();
+            let r1 = devs[i].1.send_events(&[*LedEvent::new(code, 1)]);
+            if !led_wait(devs, 600, cap, log) {
+                return pending;
+            }
+            let on = devs[i].1.get_led_state().map(|s| s.contains(code)).ok();
+            let _ = devs[i].1.send_events(&[*LedEvent::new(code, 0)]);
+            if !led_wait(devs, 300, cap, log) {
+                return pending;
+            }
+            let off = devs[i].1.get_led_state().map(|s| s.contains(code)).ok();
             log.line(&format!(
                 "LEDS {} {:<10} listed={} write={} readback_on={:?} readback_off={:?}",
                 path, name, sup, r1.map(|_| "ok".to_string()).unwrap_or_else(|e| format!("ERR {}", e)), on, off
             ));
         }
-        if let Some(o) = orig {
-            for (code, _) in leds {
-                let _ = d.send_events(&[*LedEvent::new(code, if o.contains(code) { 1 } else { 0 })]);
-            }
-            log.line(&format!("LEDS {} restored original state: {}", path, o.iter().map(|l| format!("{:?}", l)).collect::<Vec<_>>().join(",")));
+        for (j, o) in pending.drain(..) {
+            write_leds(&mut devs[j].1, &o);
+            log.line(&format!("LEDS {} restored original state: {}", devs[j].0, o.iter().map(|l| format!("{:?}", l)).collect::<Vec<_>>().join(",")));
         }
     }
+    pending
 }
 
 // ---------------------------------------------------------------- main
@@ -498,7 +721,7 @@ Usage: sunkeytest [--list] [--device PATH] [--vid VID] [--grab] [--leds]\n\
   --vid VID       USB vendor to auto-pick (hex, default 0430 = Sun)\n\
   --grab          EVIOCGRAB the evdev nodes so test keys do not reach the desktop\n\
   --leds          cycle Num/Caps/Scroll/Compose/Kana LEDs once, then restore\n\
-Stop with Ctrl-C to print the summary."
+Stop with Ctrl-C, or hold Esc for 2 seconds with --grab, to print the summary."
     );
 }
 
@@ -571,8 +794,15 @@ fn main() {
     let kpid = sel.first().map(|n| n.pid).unwrap_or(0);
 
     match log.open(kvid, kpid) {
-        Ok(p) => println!("Logging to {}", p.display()),
+        Ok(p) => log.show(&format!("Logging to {}", p.display())),
         Err(e) => eprintln!("warning: cannot create log file: {} (continuing with stdout only)", e),
+    }
+
+    // Handle signals from the start of logging, including while writing the header.
+    unsafe {
+        libc::signal(libc::SIGINT, on_signal as *const () as usize);
+        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
+        libc::signal(libc::SIGHUP, on_signal as *const () as usize);
     }
 
     // header
@@ -622,7 +852,13 @@ fn main() {
     log.line(" 1. Press every key once, left to right, row by row (Esc row, number row, Q row, ... bottom row, then keypad).");
     log.line(" 2. Hold 6 or more keys together (e.g. A S D F G H) to test rollover/ghosting.");
     log.line(" 3. Test the Sun extra keys: Stop Again Props Undo Front Copy Open Paste Find Cut, Help, and mute/volume/power.");
-    log.line(" 4. Watch the LEDs if --leds was given. Press Ctrl-C to stop and get the summary.");
+    if grab {
+        log.line(" 4. Watch the LEDs if --leds was given.");
+        log.line(" 5. To stop with --grab: press Ctrl-C (left or right Ctrl) on this keyboard, or hold Esc for 2 seconds.");
+        log.line("    Tap keys individually to test them; the exit keys are logged too.");
+    } else {
+        log.line(" 4. Watch the LEDs if --leds was given. Press Ctrl-C to stop and get the summary.");
+    }
     log.line("");
 
     // open devices
@@ -647,42 +883,41 @@ fn main() {
             Err(e) => log.line(&format!("cannot open {}: {}{}", n.path, e, if e.kind() == std::io::ErrorKind::PermissionDenied { " (need root: run with sudo)" } else { "" })),
         }
     }
+    let mut cap = Capture::default();
+    let mut pending_leds: LedStates = Vec::new();
+    let mut failed = false;
     if evdevs.is_empty() && hidraws.is_empty() {
         log.line("No device node could be opened; nothing to watch.");
-        if let Some(p) = &log.path {
-            println!("Log saved: {}", p.display());
-        }
-        std::process::exit(1);
+        failed = true;
+        STOP.store(true, Ordering::SeqCst);
     }
 
-    unsafe {
-        libc::signal(libc::SIGINT, on_signal as *const () as usize);
-        libc::signal(libc::SIGTERM, on_signal as *const () as usize);
-        libc::signal(libc::SIGHUP, on_signal as *const () as usize);
-    }
-
-    if grab {
-        for (p, d) in evdevs.iter_mut() {
-            match d.grab() {
-                Ok(()) => log.line(&format!("grabbed {} (keys will not reach the desktop)", p)),
-                Err(e) => log.line(&format!("grab {} failed: {}", p, e)),
+    if !STOP.load(Ordering::SeqCst) {
+        if grab {
+            for (p, d) in evdevs.iter_mut() {
+                match d.grab() {
+                    Ok(()) => log.line(&format!("grabbed {} (keys will not reach the desktop)", p)),
+                    Err(e) => log.line(&format!("grab {} failed: {}", p, e)),
+                }
             }
+        } else {
+            log.line("WARNING: not grabbing. Every key you press also reaches the desktop (use --grab to prevent that).");
         }
+
+        if leds {
+            pending_leds = led_test(&mut evdevs, &mut log, &mut cap);
+        }
+    }
+
+    if evdevs.iter().any(|(_, d)| d.is_grabbed()) {
+        log.line("Watching. Press keys; Ctrl-C on this keyboard or hold Esc for 2 seconds to stop.");
     } else {
-        log.line("WARNING: not grabbing. Every key you press also reaches the desktop (use --grab to prevent that).");
+        log.line("Watching. Press keys; Ctrl-C to stop.");
     }
-
-    if leds {
-        led_test(&mut evdevs, &mut log);
-    }
-
-    log.line("Watching. Press keys; Ctrl-C to stop.");
     log.line("TIME(ms)        DT(ms)     NODE                  SCAN        CODE NAME                 VALUE   HELD");
 
-    let mut an = Analyzer::default();
-    let mut pending_scan: HashMap<String, u32> = HashMap::new();
     let mut buf = [0u8; 4096];
-    while !STOP.load(Ordering::SeqCst) {
+    while !STOP.load(Ordering::SeqCst) && cap.exit.exit.is_none() {
         let mut pfds: Vec<libc::pollfd> = Vec::new();
         for (_, d) in &evdevs {
             pfds.push(libc::pollfd { fd: d.as_raw_fd(), events: libc::POLLIN, revents: 0 });
@@ -692,68 +927,30 @@ fn main() {
         }
         let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 250) };
         if r < 0 {
+            if cap.stopped() {
+                break;
+            }
             continue; // EINTR from the signal
         }
         let nev = evdevs.len();
-        for idx in 0..nev {
-            if pfds[idx].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
-                continue;
-            }
-            let (path, d) = &mut evdevs[idx];
-            let evs: Vec<InputEvent> = match d.fetch_events() {
-                Ok(it) => it.collect(),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e) => {
-                    log.line(&format!("{} read error: {} (device unplugged?)", path, e));
-                    STOP.store(true, Ordering::SeqCst);
-                    continue;
-                }
-            };
-            for ev in evs {
-                let t = mono_ms();
-                let et = ev.event_type().0;
-                let code = ev.code();
-                let val = ev.value();
-                if et == EV_MSC && code == MSC_SCAN {
-                    pending_scan.insert(path.clone(), val as u32);
-                } else if et == EV_KEY {
-                    let scan = pending_scan.remove(path);
-                    let kl = an.key(path, t, code, val, scan);
-                    let vs = match val { 0 => "up", 1 => "down", 2 => "repeat", _ => "?" };
-                    log.line(&format!(
-                        "{:>14.3}  {:>9}  {:<21} {:<11} {:>4} {:<20} {:<6}  {}",
-                        t,
-                        kl.dt.map(|d| format!("{:.3}", d)).unwrap_or_else(|| "-".into()),
-                        path,
-                        scan.map(|s| format!("0x{:08x}", s)).unwrap_or_else(|| "-".into()),
-                        code,
-                        key_name(code),
-                        vs,
-                        kl.held
-                    ));
-                } else if et == EV_SYN && code == SYN_DROPPED {
-                    an.dropped += 1;
-                    log.line(&format!("{:>14.3}  {:<21} SYN_DROPPED (kernel dropped events)", t, path));
-                } else if et == EV_LED {
-                    log.line(&format!("{:>14.3}  {:<21} EV_LED code {} value {}", t, path, code, val));
-                } else if et != EV_SYN && et != EV_MSC {
-                    log.line(&format!("{:>14.3}  {:<21} type {} code {} value {}", t, path, et, code, val));
-                }
-            }
-            let _ = EventType::KEY;
-        }
+        cap.read_evdevs(&mut evdevs, Some(&pfds), &mut log);
+        let _ = EventType::KEY;
         for j in 0..hidraws.len() {
+            if STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                break;
+            }
             if pfds[nev + j].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) == 0 {
                 continue;
             }
-            loop {
+            // Read a bounded batch so a busy device cannot delay shutdown.
+            for _ in 0..64 {
                 let (path, f, has) = &mut hidraws[j];
                 match f.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         let t = mono_ms();
                         let rep = &buf[..n];
-                        let roll = an.hid(rep, *has);
+                        let roll = cap.an.hid(rep, *has);
                         log.line(&format!("{:>14.3}  {:<21} HID[{}] {}{}", t, path, n, hexdump(rep), if roll { "  <== ROLLOVER ERROR (0x01)" } else { "" }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -764,22 +961,45 @@ fn main() {
                 }
             }
         }
+        // Check elapsed time even when no repeat events arrive while Esc is held.
+        cap.exit.tick(mono_ms());
         let _ = RawFd::default;
     }
 
-    // release grabs
+    // Release every grab and restore changed LEDs before reporting shutdown.
+    let mut released = Vec::new();
     for (p, d) in evdevs.iter_mut() {
         if d.is_grabbed() {
             let _ = d.ungrab();
-            log.line(&format!("ungrabbed {}", p));
+            released.push(p.clone());
         }
     }
+    // A completed LED test has already restored the LEDs.
+    for (i, o) in &pending_leds {
+        write_leds(&mut evdevs[*i].1, o);
+    }
+    for p in released {
+        log.line(&format!("ungrabbed {}", p));
+    }
+    for (i, o) in &pending_leds {
+        log.line(&format!("LEDS {} restored original state on exit: {}", evdevs[*i].0, o.iter().map(|l| format!("{:?}", l)).collect::<Vec<_>>().join(",")));
+    }
+    let sig = STOP_SIGNAL.load(Ordering::SeqCst);
+    if let Some(chord) = cap.exit.exit {
+        log.line(&format!("Stopped by {}. Any keys used to stop that are still held will appear below as pressed but never released.", chord.describe()));
+    } else if sig != 0 {
+        log.line(&format!("Stopped by {}.", signal_name(sig)));
+    } else if !failed {
+        log.line("Stopped because an input device could not be read.");
+    }
     log.line("");
-    for l in an.summary().lines() {
+    for l in cap.an.summary().lines() {
         log.line(l);
     }
-    if let Some(p) = &log.path {
-        println!("Log saved: {}", p.display());
+    log.saved();
+    if failed {
+        drop(evdevs);
+        std::process::exit(1);
     }
 }
 
@@ -876,4 +1096,103 @@ mod tests {
         let with_id = [0x05, 0x01, 0x85, 0x02, 0x09, 0x06];
         assert!(descriptor_has_report_id(&with_id));
     }
+
+    fn synth(code: KeyCode, value: i32) -> InputEvent {
+        InputEvent::new(EV_KEY, code.0, value)
+    }
+
+    #[test]
+    fn ctrl_c_exits_with_either_control() {
+        for ctrl in [KeyCode::KEY_LEFTCTRL, KeyCode::KEY_RIGHTCTRL] {
+            let mut x = ExitDetector::default();
+            assert_eq!(x.event("e", 0.0, &synth(ctrl, 1), true), None);
+            assert_eq!(x.event("e", 10.0, &synth(KeyCode::KEY_C, 1), true), Some(ExitChord::CtrlC));
+
+            let mut reverse = ExitDetector::default();
+            assert_eq!(reverse.event("e", 0.0, &synth(KeyCode::KEY_C, 1), true), None);
+            assert_eq!(reverse.event("e", 10.0, &synth(ctrl, 1), true), Some(ExitChord::CtrlC));
+        }
+    }
+
+    #[test]
+    fn separate_keys_and_ungrabbed_chords_do_not_exit() {
+        let mut x = ExitDetector::default();
+        let events = [
+            (KeyCode::KEY_LEFTCTRL, 1), (KeyCode::KEY_LEFTCTRL, 0),
+            (KeyCode::KEY_C, 1), (KeyCode::KEY_C, 0),
+            (KeyCode::KEY_RIGHTCTRL, 1), (KeyCode::KEY_A, 1),
+            (KeyCode::KEY_RIGHTCTRL, 0), (KeyCode::KEY_C, 1),
+        ];
+        for (i, (k, v)) in events.iter().enumerate() {
+            assert_eq!(x.event("e", i as f64 * 100.0, &synth(*k, *v), true), None);
+        }
+        let mut ungrabbed = ExitDetector::default();
+        assert_eq!(ungrabbed.event("e", 0.0, &synth(KeyCode::KEY_LEFTCTRL, 1), false), None);
+        assert_eq!(ungrabbed.event("e", 10.0, &synth(KeyCode::KEY_C, 1), false), None);
+        assert_eq!(ungrabbed.event("e", 20.0, &synth(KeyCode::KEY_ESC, 1), false), None);
+        assert_eq!(ungrabbed.tick(3000.0), None);
+    }
+
+    #[test]
+    fn chord_keys_are_recorded_first() {
+        let mut cap = Capture::default();
+        let path = std::env::temp_dir().join(format!("sunkeytest-unit-{}.log", std::process::id()));
+        let mut log = Log::new();
+        log.stdout_gone = true;
+        log.file = Some(File::create(&path).unwrap());
+        let ctrl = KeyCode::KEY_LEFTCTRL;
+        let c = KeyCode::KEY_C;
+        cap.event("e", 0.0, &synth(ctrl, 1), true, &mut log);
+        cap.event("e", 100.0, &synth(c, 1), true, &mut log);
+        assert_eq!(cap.exit.exit, Some(ExitChord::CtrlC));
+        assert_eq!(cap.an.keys[&ctrl.0].press, 1);
+        assert_eq!(cap.an.keys[&c.0].press, 1);
+        // The file is still open: both lines must already have been flushed.
+        let content = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(content.lines().count(), 2);
+        assert!(content.contains("KEY_LEFTCTRL"));
+        assert!(content.contains("KEY_C"));
+    }
+
+    #[test]
+    fn hold_escape_two_seconds_without_repeats() {
+        let mut x = ExitDetector::default();
+        assert_eq!(x.event("e", 100.0, &synth(KeyCode::KEY_ESC, 1), true), None);
+        assert_eq!(x.tick(2099.0), None);
+        assert_eq!(x.tick(2100.0), Some(ExitChord::HoldEsc));
+    }
+
+    #[test]
+    fn escape_repeats_do_not_reset_timer() {
+        let mut x = ExitDetector::default();
+        assert_eq!(x.event("e", 0.0, &synth(KeyCode::KEY_ESC, 1), true), None);
+        for t in [500.0, 1000.0, 1500.0] {
+            assert_eq!(x.event("e", t, &synth(KeyCode::KEY_ESC, 2), true), None);
+        }
+        assert_eq!(x.event("e", 2000.0, &synth(KeyCode::KEY_ESC, 2), true), Some(ExitChord::HoldEsc));
+    }
+
+    #[test]
+    fn short_escape_presses_do_not_exit() {
+        let mut x = ExitDetector::default();
+        assert_eq!(x.event("e", 0.0, &synth(KeyCode::KEY_ESC, 1), true), None);
+        assert_eq!(x.event("e", 1900.0, &synth(KeyCode::KEY_ESC, 0), true), None);
+        assert_eq!(x.tick(5000.0), None);
+        assert_eq!(x.event("e", 6000.0, &synth(KeyCode::KEY_ESC, 1), true), None);
+        assert_eq!(x.tick(7999.0), None);
+        assert_eq!(x.event("e", 7999.0, &synth(KeyCode::KEY_ESC, 0), true), None);
+        assert_eq!(x.tick(10000.0), None);
+    }
+
+    #[test]
+    fn dropped_events_clear_exit_detector() {
+        let mut x = ExitDetector::default();
+        x.event("e", 0.0, &synth(KeyCode::KEY_LEFTCTRL, 1), true);
+        x.event("e", 1.0, &synth(KeyCode::KEY_ESC, 1), true);
+        x.event("e", 2.0, &InputEvent::new(EV_SYN, SYN_DROPPED, 0), true);
+        assert_eq!(x.event("e", 10.0, &synth(KeyCode::KEY_C, 1), true), None);
+        assert_eq!(x.tick(3000.0), None);
+    }
+
 }
