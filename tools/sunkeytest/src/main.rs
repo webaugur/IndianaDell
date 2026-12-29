@@ -374,11 +374,11 @@ fn led_test(devs: &mut [(String, Device)], log: &mut Log) {
         (LedCode::LED_KANA, "KANA"),
     ];
     for (path, d) in devs.iter_mut() {
-        let supported = d.supported_leds().cloned();
+        let supported = d.supported_leds().map(|s| s.iter().collect::<Vec<_>>());
         let orig = d.get_led_state().ok();
         log.line(&format!("LEDS {} supported: {}", path, supported.as_ref().map(|s| s.iter().map(|l| format!("{:?}", l)).collect::<Vec<_>>().join(",")).unwrap_or_else(|| "none".into())));
         for (code, name) in leds {
-            let sup = supported.as_ref().map(|s| s.contains(code)).unwrap_or(false);
+            let sup = supported.as_ref().map(|s| s.contains(&code)).unwrap_or(false);
             let r1 = d.send_events(&[*LedEvent::new(code, 1)]);
             std::thread::sleep(std::time::Duration::from_millis(600));
             let on = d.get_led_state().map(|s| s.contains(code)).ok();
