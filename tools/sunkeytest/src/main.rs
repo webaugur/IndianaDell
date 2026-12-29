@@ -37,6 +37,60 @@ fn rd(p: impl AsRef<Path>) -> String {
 }
 
 // ---------------------------------------------------------------- logging
+struct SudoUser {
+    home: PathBuf,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+// Ubuntu's sudo resets HOME to /root; use the invoking user's passwd entry.
+fn lookup_sudo_user(user: Option<&str>, uid: Option<&str>, gid: Option<&str>) -> Option<SudoUser> {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    let uid: Option<libc::uid_t> = uid.and_then(|v| v.parse().ok());
+    let gid: Option<libc::gid_t> = gid.and_then(|v| v.parse().ok());
+    let name = user.filter(|v| !v.is_empty()).and_then(|v| CString::new(v).ok());
+    unsafe {
+        let mut pw: *mut libc::passwd = std::ptr::null_mut();
+        if let Some(name) = &name {
+            pw = libc::getpwnam(name.as_ptr());
+        }
+        if pw.is_null() {
+            if let Some(id) = uid {
+                pw = libc::getpwuid(id);
+            }
+        }
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let home = CStr::from_ptr((*pw).pw_dir).to_bytes();
+        if home.is_empty() {
+            return None;
+        }
+        Some(SudoUser {
+            home: PathBuf::from(std::ffi::OsStr::from_bytes(home)),
+            uid: uid.unwrap_or((*pw).pw_uid),
+            gid: gid.unwrap_or((*pw).pw_gid),
+        })
+    }
+}
+
+fn resolve_log_dir(home: Option<String>, sudo: Option<&SudoUser>) -> PathBuf {
+    let base = match sudo {
+        Some(s) => s.home.clone(),
+        None => PathBuf::from(home.unwrap_or_else(|| ".".into())),
+    };
+    base.join("Documents/sunkeytest-logs")
+}
+
+fn chown_fd(file: &File, s: &SudoUser) -> std::io::Result<()> {
+    if unsafe { libc::fchown(file.as_raw_fd(), s.uid, s.gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 struct Log {
     file: Option<File>,
     pub path: Option<PathBuf>,
@@ -46,9 +100,33 @@ impl Log {
         Log { file: None, path: None }
     }
     fn open(&mut self, vid: u16, pid: u16) -> std::io::Result<PathBuf> {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        let dir = PathBuf::from(home).join("Documents/sunkeytest-logs");
+        let sudo = lookup_sudo_user(
+            std::env::var("SUDO_USER").ok().as_deref(),
+            std::env::var("SUDO_UID").ok().as_deref(),
+            std::env::var("SUDO_GID").ok().as_deref(),
+        );
+        let dir = std::path::absolute(resolve_log_dir(std::env::var("HOME").ok(), sudo.as_ref()))?;
+        let owner = sudo.as_ref().filter(|_| unsafe { libc::geteuid() } == 0);
+        let missing: Vec<PathBuf> = dir.ancestors()
+            .take_while(|p| fs::symlink_metadata(p).is_err())
+            .map(Path::to_path_buf)
+            .collect();
         fs::create_dir_all(&dir)?;
+        let warn = |p: &Path, e: std::io::Error| {
+            eprintln!("warning: cannot change owner of {}: {}", p.display(), e);
+        };
+        if let Some(s) = owner {
+            for d in missing.iter().rev() {
+                let result = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(d)
+                    .and_then(|f| chown_fd(&f, s));
+                if let Err(e) = result {
+                    warn(d, e);
+                }
+            }
+        }
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t;
         let mut tm: libc::tm = unsafe { std::mem::zeroed() };
         unsafe { libc::localtime_r(&secs, &mut tm) };
@@ -57,7 +135,18 @@ impl Log {
             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec
         );
         let path = dir.join(format!("sunkeytest-{:04x}:{:04x}-{}.log", vid, pid, stamp));
-        self.file = Some(File::create(&path)?);
+        let file = if owner.is_some() {
+            OpenOptions::new().write(true).create(true).truncate(true)
+                .custom_flags(libc::O_NOFOLLOW).open(&path)?
+        } else {
+            File::create(&path)?
+        };
+        if let Some(s) = owner {
+            if let Err(e) = chown_fd(&file, s) {
+                warn(&path, e);
+            }
+        }
+        self.file = Some(file);
         self.path = Some(path.clone());
         Ok(path)
     }
@@ -560,6 +649,9 @@ fn main() {
     }
     if evdevs.is_empty() && hidraws.is_empty() {
         log.line("No device node could be opened; nothing to watch.");
+        if let Some(p) = &log.path {
+            println!("Log saved: {}", p.display());
+        }
         std::process::exit(1);
     }
 
@@ -701,6 +793,36 @@ fn chrono_local() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_path_resolution() {
+        let root = lookup_sudo_user(Some("root"), Some("0"), Some("0")).unwrap();
+        assert_eq!(
+            resolve_log_dir(Some("/fallback".into()), Some(&root)),
+            root.home.join("Documents/sunkeytest-logs")
+        );
+        let by_uid = lookup_sudo_user(None, Some("0"), None).unwrap();
+        assert_eq!(by_uid.home, root.home);
+        assert_eq!((by_uid.uid, by_uid.gid), (root.uid, root.gid));
+
+        let current = unsafe { libc::getuid() };
+        let current_user = lookup_sudo_user(None, Some(&current.to_string()), Some("42")).unwrap();
+        assert_eq!((current_user.uid, current_user.gid), (current, 42));
+
+        assert_eq!(
+            resolve_log_dir(Some("/fallback".into()), None),
+            PathBuf::from("/fallback/Documents/sunkeytest-logs")
+        );
+        assert!(lookup_sudo_user(None, None, None).is_none());
+        let missing = lookup_sudo_user(Some("sunkeytest-no-such-user-7f3a"), None, None);
+        assert!(missing.is_none());
+        assert_eq!(
+            resolve_log_dir(Some("/fallback".into()), missing.as_ref()),
+            PathBuf::from("/fallback/Documents/sunkeytest-logs")
+        );
+        assert_eq!(resolve_log_dir(None, None), PathBuf::from("./Documents/sunkeytest-logs"));
+    }
+
 
     #[test]
     fn counts_and_held() {

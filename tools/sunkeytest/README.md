@@ -38,7 +38,9 @@ Without `--grab` a warning is printed: keys also reach the desktop.
 
 Every line goes to stdout and to
 `~/Documents/sunkeytest-logs/sunkeytest-<vid>:<pid>-<YYYYmmdd-HHMMSS>.log`
-(with `sudo`, `HOME` is still your home, so the log lands in your Documents).
+(with sudo, the log lands in the home directory of the user who ran sudo,
+and new log directories and files are owned by that user). The full path is
+printed at start and at exit.
 
 Start header: kernel version, command line, uid, every node of the chosen USB
 device with interface numbers, the HID report descriptor(s) in hex,
