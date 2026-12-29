@@ -1,0 +1,12 @@
+[package]
+name = "sunkeytest"
+version = "0.1.0"
+edition = "2021"
+description = "Fast-and-dirty key/HID logger for Sun Type 5/6/7 USB keyboards"
+
+[dependencies]
+evdev = "0.13"
+libc = "0.2"
+
+[profile.release]
+debug = false
