@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# thumper-readonly-root on|off|status  -- toggle overlayroot (tmpfs overlay over a read-only root).
+# With it ON, writes go to RAM and vanish at reboot, so hard power cuts can't damage the root fs.
+# To change anything persistently while ON: `sudo overlayroot-chroot`, or turn it off and reboot.
+set -euo pipefail
+conf=/etc/overlayroot.local.conf
+case ${1:-status} in
+  on)  echo 'overlayroot="tmpfs:swap=0,recurse=0"' > "$conf"; echo "read-only root ON after reboot";;
+  off) if grep -q overlayroot= /proc/cmdline 2>/dev/null || mountpoint -q /media/root-ro; then
+         overlayroot-chroot sh -c "echo 'overlayroot=\"\"' > $conf"; else echo 'overlayroot=""' > "$conf"; fi
+       echo "read-only root OFF after reboot";;
+  status) mountpoint -q /media/root-ro && echo "currently: read-only (overlay)" || echo "currently: read-write"
+          cat "$conf" 2>/dev/null || true;;
+  *) echo "usage: $0 on|off|status" >&2; exit 2;;
+esac

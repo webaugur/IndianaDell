@@ -1,0 +1,19 @@
+[Unit]
+Description=llama.cpp OpenAI-compatible server (TITAN Xp, NUMA-pinned)
+After=network-online.target nvidia-persistenced.service
+Wants=network-online.target nvidia-persistenced.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=llama
+Group=llama
+SupplementaryGroups=video render
+ExecStart=/usr/local/sbin/llama-numa-launch
+Restart=on-failure
+RestartSec=5
+LimitMEMLOCK=infinity
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

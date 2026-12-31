@@ -39,6 +39,7 @@ Dell Precision T5810 (B1GMB42) workstation project — hardware inventory, rebui
 | **Lab hosts (three roles)** | `docs/lab-hosts.md` | — |
 | **Safar field console** | `docs/safar-inventory.md` | — |
 | **Thumper hardware inventory** | `docs/thumper-inventory.md` | — |
+| **Thumper LLM server (ISO build)** | `docs/thumper-llm-server.md`, `scripts/thumper-llm-iso/` | — |
 | **WCH + CS202 USB audio dock** | Hardware manual USB section; live scan `docs/usb-wch-cs202-dock.md` | in inventory PDF |
 | **JMicron USB-SATA dock** | `docs/usb-dock-stability.md` | — |
 | **FactoryDocs index** | `FactoryDocs/README.md` | — |

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Fetch (or copy with --from FILE) the configured GGUF into /var/lib/llama/models and verify it.
+set -euo pipefail
+source /etc/llama/llama.env
+dst=/var/lib/llama/models/$MODEL_FILE
+mkdir -p /var/lib/llama/models
+if [[ ${1:-} == --from ]]; then cp -v "$2" "$dst.part"; else curl -fL --retry 5 -C - -o "$dst.part" "$MODEL_URL"; fi
+if [[ -n ${MODEL_SHA256:-} ]]; then echo "$MODEL_SHA256  $dst.part" | sha256sum -c -; fi
+mv "$dst.part" "$dst"; chown -R llama:llama /var/lib/llama
+systemctl restart llama-server.service || true

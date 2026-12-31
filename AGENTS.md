@@ -13,6 +13,7 @@
 | **Thumper** (`user@thumper.local`) | NVIDIA TITAN Xp, DragonSDR backup target, GPU inference | **`docs/thumper-gpu.md`** |
 | **Thumper storage / ZFS / boot** | Disk IDs, pool GUIDs, GPT reconstruction | **`docs/thumper-storage.md`** |
 | **Thumper hardware inventory** | CPU/RAM/GPU/disks after 26.04 reinstall | **`docs/thumper-inventory.md`** |
+| **Thumper LLM server** | Headless Ubuntu 24.04 + NVIDIA 580 + llama.cpp ISO build | **`docs/thumper-llm-server.md`**, `scripts/thumper-llm-iso/` |
 
 ### Thumper GPU — do not forget
 
@@ -23,6 +24,11 @@
 - Do **not** run `bin/apply-amdgpu` on Thumper.
 
 When the user asks about second GPU, temperature throttling, or Thumper CUDA, **read `docs/thumper-gpu.md` first**.
+
+## Worktrees and merged branches (standing rule)
+
+- GitHub work happens in git worktrees under `~/Documents/Grok_Automation/` (e.g. `IndianaDell-thumper-llm`), never directly in `~/Documents/IndianaDell`.
+- **After a branch is merged, run `make clean` in that worktree** (e.g. `scripts/thumper-llm-iso/`, and any other directory with a Makefile the branch added) **and keep the worktree** — do not `git worktree remove` it.
 
 ## New scripts in bin/
 

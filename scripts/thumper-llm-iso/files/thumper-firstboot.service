@@ -1,0 +1,12 @@
+[Unit]
+Description=Thumper first-boot tuning (initramfs MODULES=dep, disable cloud-init)
+After=cloud-final.service
+ConditionPathExists=!/etc/cloud/cloud-init.disabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/thumper-firstboot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
